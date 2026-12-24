@@ -1,9 +1,11 @@
 use crate::models::{
     HostKeyChallenge, MagpieInfo, RemoteJob, ServerInfo, WireGuardInfo, WorkAccountInfo,
 };
+use crate::ssh::auth::{load_ssh_private_key, resolve_private_key_file, SshAuth};
 use crate::store::trust::{HostTrustStore, TrustOutcome};
 use russh::client::{self, Config, Handle};
 use russh::keys::ssh_key::HashAlg;
+use russh::keys::PrivateKeyWithHashAlg;
 use russh::{Channel, ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -82,6 +84,7 @@ pub struct SshSession {
     pub port: u16,
     pub login_username: String,
     pub fingerprint: String,
+    pub identity_file: Option<String>,
     remote_dir: String,
     sudo_prefix: String,
 }
@@ -124,10 +127,14 @@ pub fn validate_ubuntu_os_release(content: &str) -> Result<(), String> {
     let id = map.get("ID").map(String::as_str).unwrap_or("");
     let version = map.get("VERSION_ID").map(String::as_str).unwrap_or("");
     if id != "ubuntu" {
-        return Err(format!("本程序仅支持 Ubuntu 22.04 / 24.04，当前系统为 {id}。"));
+        return Err(format!(
+            "本程序仅支持 Ubuntu 22.04 / 24.04，当前系统为 {id}。"
+        ));
     }
     if version != "22.04" && version != "24.04" {
-        return Err(format!("本程序仅支持 Ubuntu 22.04 / 24.04，当前版本为 Ubuntu {version}。"));
+        return Err(format!(
+            "本程序仅支持 Ubuntu 22.04 / 24.04，当前版本为 Ubuntu {version}。"
+        ));
     }
     Ok(())
 }
@@ -151,7 +158,7 @@ impl SshSession {
         host: &str,
         port: u16,
         username: &str,
-        password: &str,
+        auth: SshAuth,
         trust_store: HostTrustStore,
     ) -> Result<ConnectSessionResult, String> {
         let config = Arc::new(Config {
@@ -188,13 +195,7 @@ impl SshSession {
             .clone()
             .unwrap_or_default();
 
-        let auth = handle
-            .authenticate_password(username, password)
-            .await
-            .map_err(|e| format!("SSH 认证失败：{e}"))?;
-        if !auth.success() {
-            return Err("SSH 用户名或密码错误。".into());
-        }
+        authenticate_handle(&mut handle, username, &auth).await?;
 
         let handle = Arc::new(AsyncMutex::new(handle));
         let os_release = Self::exec_raw(&handle, "cat /etc/os-release", 15).await?;
@@ -206,7 +207,10 @@ impl SshSession {
         } else {
             let check = Self::exec_raw(&handle, "sudo -n true", 10).await?;
             if check.exit_status != 0 {
-                return Err("当前账户不是 root 且未配置免密 sudo，请使用 root 或免密 sudo 账户登录。".into());
+                return Err(
+                    "当前账户不是 root 且未配置免密 sudo，请使用 root 或免密 sudo 账户登录。"
+                        .into(),
+                );
             }
             "sudo -n ".to_string()
         };
@@ -219,7 +223,21 @@ impl SshSession {
         if !remote_dir.starts_with("/tmp/vps-desk.") {
             return Err("服务器返回的临时目录路径异常。".into());
         }
-        let _ = Self::exec_raw(&handle, &format!("chmod 700 {}", shell_quote(&remote_dir)), 10).await;
+        let _ = Self::exec_raw(
+            &handle,
+            &format!("chmod 700 {}", shell_quote(&remote_dir)),
+            10,
+        )
+        .await;
+
+        let identity_file = match &auth {
+            SshAuth::PrivateKey { path, .. } => Some(
+                resolve_private_key_file(path)?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            SshAuth::Password { .. } => None,
+        };
 
         let session = Self {
             handle,
@@ -227,12 +245,17 @@ impl SshSession {
             port,
             login_username: username.to_string(),
             fingerprint,
+            identity_file,
             remote_dir,
             sudo_prefix,
         };
 
         session
-            .upload_file(&format!("{}/agent.py", session.remote_dir), AGENT_PY.as_bytes(), 0o700)
+            .upload_file(
+                &format!("{}/agent.py", session.remote_dir),
+                AGENT_PY.as_bytes(),
+                0o700,
+            )
             .await?;
 
         Ok(ConnectSessionResult::Connected(session))
@@ -263,9 +286,14 @@ impl SshSession {
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, ext } if ext == 1 => stderr.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                        stderr.extend_from_slice(&data)
+                    }
                     ChannelMsg::ExitStatus { exit_status: code } => {
-                        apply_channel_exit_event(ChannelEventKind::ExitStatus(code), &mut exit_status);
+                        apply_channel_exit_event(
+                            ChannelEventKind::ExitStatus(code),
+                            &mut exit_status,
+                        );
                     }
                     ChannelMsg::ExitSignal { .. } => {
                         apply_channel_exit_event(ChannelEventKind::ExitSignal, &mut exit_status);
@@ -345,7 +373,11 @@ impl SshSession {
         background: bool,
         timeout_secs: u64,
     ) -> Result<Value, String> {
-        let req_path = format!("{}/req-{}.json", self.remote_dir, uuid::Uuid::new_v4().simple());
+        let req_path = format!(
+            "{}/req-{}.json",
+            self.remote_dir,
+            uuid::Uuid::new_v4().simple()
+        );
         let body = serde_json::to_vec(&json!({
             "op": op,
             "options": options,
@@ -373,7 +405,8 @@ impl SshSession {
         match extract_vd_result(&out.stdout) {
             Ok(val) => Ok(val),
             Err(e) => {
-                if !out.stderr.trim().is_empty() && e == "远端部署模块未返回结构化结果。" {
+                if !out.stderr.trim().is_empty() && e == "远端部署模块未返回结构化结果。"
+                {
                     Err(format!("远端执行异常：{}", out.stderr.trim()))
                 } else {
                     Err(e)
@@ -391,7 +424,9 @@ impl SshSession {
     }
 
     pub async fn egress_probe(&self) -> Result<String, String> {
-        let val = self.request_agent("egress_probe", json!({}), false, 45).await?;
+        let val = self
+            .request_agent("egress_probe", json!({}), false, 45)
+            .await?;
         val.get("ip")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -399,7 +434,9 @@ impl SshSession {
     }
 
     pub async fn account_info(&self) -> Result<WorkAccountInfo, String> {
-        let val = self.request_agent("account_info", json!({}), false, 15).await?;
+        let val = self
+            .request_agent("account_info", json!({}), false, 15)
+            .await?;
         serde_json::from_value(val).map_err(|e| format!("读取工作账户信息失败：{e}"))
     }
 
@@ -414,11 +451,20 @@ impl SshSession {
         self.wireguard_info_for_device("", false).await
     }
 
-    pub async fn wireguard_info_for_device(&self, device: &str, register: bool) -> Result<WireGuardInfo, String> {
+    pub async fn wireguard_info_for_device(
+        &self,
+        device: &str,
+        register: bool,
+    ) -> Result<WireGuardInfo, String> {
         let val = self
-            .request_agent("wireguard_info", json!({
-                "publicHost": self.host, "deviceId": device, "register": register
-            }), false, 35)
+            .request_agent(
+                "wireguard_info",
+                json!({
+                    "publicHost": self.host, "deviceId": device, "register": register
+                }),
+                false,
+                35,
+            )
             .await?;
         serde_json::from_value(val).map_err(|e| format!("读取 WireGuard 配置信息失败：{e}"))
     }
@@ -430,7 +476,12 @@ impl SshSession {
 
     pub async fn poll_job(&self, job_id: &str, offset: u64) -> Result<JobPollResult, String> {
         let val = self
-            .request_agent("job_poll", json!({ "jobId": job_id, "offset": offset }), false, 15)
+            .request_agent(
+                "job_poll",
+                json!({ "jobId": job_id, "offset": offset }),
+                false,
+                15,
+            )
             .await?;
         serde_json::from_value(val).map_err(|e| format!("读取后台任务进度失败：{e}"))
     }
@@ -452,7 +503,11 @@ impl SshSession {
     pub async fn disconnect(&self) {
         let _ = Self::exec_raw(
             &self.handle,
-            &format!("{}rm -rf -- {}", self.sudo_prefix, shell_quote(&self.remote_dir)),
+            &format!(
+                "{}rm -rf -- {}",
+                self.sudo_prefix,
+                shell_quote(&self.remote_dir)
+            ),
             5,
         )
         .await;
@@ -461,6 +516,40 @@ impl SshSession {
             .disconnect(Disconnect::ByApplication, "closed", "en")
             .await;
     }
+}
+
+async fn authenticate_handle(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    auth: &SshAuth,
+) -> Result<(), String> {
+    match auth {
+        SshAuth::Password { password } => {
+            let result = handle
+                .authenticate_password(username, password)
+                .await
+                .map_err(|e| format!("SSH 认证失败：{e}"))?;
+            if !result.success() {
+                return Err("SSH 用户名或密码错误。".into());
+            }
+        }
+        SshAuth::PrivateKey { path, passphrase } => {
+            let key = load_ssh_private_key(path, passphrase.as_deref())?;
+            let hash_alg = match handle.best_supported_rsa_hash().await {
+                Ok(Some(inner)) => inner,
+                Ok(None) | Err(_) => Some(HashAlg::Sha512),
+            };
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+            let result = handle
+                .authenticate_publickey(username, key)
+                .await
+                .map_err(|e| format!("SSH 私钥认证失败：{e}"))?;
+            if !result.success() {
+                return Err("SSH 私钥认证失败，请确认用户名与私钥是否匹配。".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ExecOutput {
@@ -472,6 +561,7 @@ struct ExecOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::server::Server;
 
     #[test]
     fn shell_quote_handles_single_quotes_and_spaces() {
@@ -505,9 +595,187 @@ mod tests {
     #[test]
     fn channel_loop_continues_past_eof_to_capture_nonzero_exit_status() {
         let mut exit_status = 0u32;
-        assert!(!apply_channel_exit_event(ChannelEventKind::Eof, &mut exit_status));
-        assert!(!apply_channel_exit_event(ChannelEventKind::ExitStatus(1), &mut exit_status));
-        assert!(apply_channel_exit_event(ChannelEventKind::Close, &mut exit_status));
+        assert!(!apply_channel_exit_event(
+            ChannelEventKind::Eof,
+            &mut exit_status
+        ));
+        assert!(!apply_channel_exit_event(
+            ChannelEventKind::ExitStatus(1),
+            &mut exit_status
+        ));
+        assert!(apply_channel_exit_event(
+            ChannelEventKind::Close,
+            &mut exit_status
+        ));
         assert_eq!(exit_status, 1);
+    }
+
+    fn generate_ed25519(path: &std::path::Path, passphrase: &str) {
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-q", "-f"])
+            .arg(path)
+            .args(["-N", passphrase])
+            .status()
+            .expect("ssh-keygen should be available in the test environment");
+        assert!(status.success(), "failed to generate a temporary test key");
+        let pub_path = std::path::PathBuf::from(format!("{}.pub", path.display()));
+        let _ = std::fs::remove_file(pub_path);
+    }
+
+    #[derive(Clone)]
+    struct AuthTestServer {
+        allowed_user: String,
+        allowed_key: russh::keys::PublicKey,
+        password_user: String,
+        password: String,
+    }
+
+    struct AuthTestHandler {
+        allowed_user: String,
+        allowed_key: russh::keys::PublicKey,
+        password_user: String,
+        password: String,
+    }
+
+    impl russh::server::Server for AuthTestServer {
+        type Handler = AuthTestHandler;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            AuthTestHandler {
+                allowed_user: self.allowed_user.clone(),
+                allowed_key: self.allowed_key.clone(),
+                password_user: self.password_user.clone(),
+                password: self.password.clone(),
+            }
+        }
+    }
+
+    impl russh::server::Handler for AuthTestHandler {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            public_key: &russh::keys::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == self.allowed_user
+                && public_key.fingerprint(HashAlg::Sha256)
+                    == self.allowed_key.fingerprint(HashAlg::Sha256)
+            {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == self.password_user && password == self.password {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+    }
+
+    async fn connect_trusted_handle(port: u16, trust: HostTrustStore) -> Handle<ClientHandler> {
+        let challenge = Arc::new(Mutex::new(None));
+        let accepted_fingerprint = Arc::new(Mutex::new(None));
+        let make_handler = |trust_store: HostTrustStore| ClientHandler {
+            host: "127.0.0.1".into(),
+            port,
+            trust_store,
+            challenge: challenge.clone(),
+            accepted_fingerprint: accepted_fingerprint.clone(),
+        };
+
+        let config = Arc::new(Config::default());
+        match client::connect(
+            config.clone(),
+            ("127.0.0.1", port),
+            make_handler(trust.clone()),
+        )
+        .await
+        {
+            Ok(handle) => handle,
+            Err(_) => {
+                let ch = challenge
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("first connect should ask for trust");
+                trust.record(&ch.host, ch.port, &ch.fingerprint).unwrap();
+                client::connect(config, ("127.0.0.1", port), make_handler(trust))
+                    .await
+                    .expect("trusted reconnect")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_ssh_auth_accepts_password_and_private_key_for_ubuntu() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_key_path = dir.path().join("host_ed25519");
+        let client_key_path = dir.path().join("ssh-key-2026-12-19 (1).key");
+        generate_ed25519(&host_key_path, "");
+        generate_ed25519(&client_key_path, "");
+
+        let host_key = russh::keys::load_secret_key(&host_key_path, None).unwrap();
+        let client_key = russh::keys::load_secret_key(&client_key_path, None).unwrap();
+        let allowed_key = client_key.public_key().clone();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut server = AuthTestServer {
+            allowed_user: "ubuntu".into(),
+            allowed_key,
+            password_user: "root".into(),
+            password: "pw".into(),
+        };
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            let _ = server.run_on_socket(server_config, &listener).await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let trust_dir = tempfile::tempdir().unwrap();
+        let trust = HostTrustStore::new(trust_dir.path().to_path_buf());
+
+        let mut password_handle = connect_trusted_handle(port, trust.clone()).await;
+        authenticate_handle(
+            &mut password_handle,
+            "root",
+            &SshAuth::Password {
+                password: "pw".into(),
+            },
+        )
+        .await
+        .expect("password login should still work");
+
+        let mut key_handle = connect_trusted_handle(port, trust).await;
+        authenticate_handle(
+            &mut key_handle,
+            "ubuntu",
+            &SshAuth::PrivateKey {
+                path: client_key_path.to_string_lossy().into_owned(),
+                passphrase: None,
+            },
+        )
+        .await
+        .expect("private key login with spaces in the filename should work");
     }
 }

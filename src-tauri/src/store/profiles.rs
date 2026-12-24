@@ -49,14 +49,16 @@ impl ProfileStore {
         } else {
             items.insert(0, profile);
         }
-        let bytes = serde_json::to_vec_pretty(&items).map_err(|e| format!("序列化服务器列表失败：{e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(&items).map_err(|e| format!("序列化服务器列表失败：{e}"))?;
         atomic_write_json(&self.profiles_path(), &bytes)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let mut items = self.list()?;
         items.retain(|p| p.id != id);
-        let bytes = serde_json::to_vec_pretty(&items).map_err(|e| format!("序列化服务器列表失败：{e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(&items).map_err(|e| format!("序列化服务器列表失败：{e}"))?;
         atomic_write_json(&self.profiles_path(), &bytes)
     }
 
@@ -73,7 +75,8 @@ impl ProfileStore {
 
     pub fn save_rdp_preferences(&self, prefs: &RdpPreferences) -> Result<(), String> {
         prefs.validate()?;
-        let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| format!("序列化远程桌面设置失败：{e}"))?;
+        let bytes =
+            serde_json::to_vec_pretty(prefs).map_err(|e| format!("序列化远程桌面设置失败：{e}"))?;
         atomic_write_json(&self.rdp_prefs_path(), &bytes)
     }
 
@@ -125,15 +128,42 @@ mod tests {
             port: 22,
             username: "root".into(),
             note: "US VPS".into(),
+            auth_method: crate::models::SshAuthMethod::Password,
+            private_key_path: String::new(),
         };
         store.upsert(p.clone()).unwrap();
         assert_eq!(store.list().unwrap(), vec![p]);
 
         let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
-        assert!(!raw.contains("password"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed[0].get("password").is_none());
+        assert!(!raw.contains("BEGIN"));
+        assert!(!raw.contains("PRIVATE KEY"));
 
         store.delete("srv-1").unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn profile_store_saves_private_key_path_without_key_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path().to_path_buf());
+        let p = ServerProfile {
+            id: "srv-key".into(),
+            host: "203.0.113.10".into(),
+            port: 22,
+            username: "ubuntu".into(),
+            note: String::new(),
+            auth_method: crate::models::SshAuthMethod::PrivateKey,
+            private_key_path: "/tmp/ssh-key-2026-12-19 (1).key".into(),
+        };
+        store.upsert(p.clone()).unwrap();
+        assert_eq!(store.list().unwrap(), vec![p]);
+        let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+        assert!(raw.contains("ssh-key-2026-12-19 (1).key"));
+        assert!(!raw.contains("BEGIN"));
+        assert!(!raw.contains("PRIVATE KEY"));
+        assert!(!raw.to_lowercase().contains("passphrase"));
     }
 
     #[test]

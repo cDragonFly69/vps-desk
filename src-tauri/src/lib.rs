@@ -103,6 +103,8 @@ pub fn run() {
             commands::confirm_host_key,
             commands::has_active_rdp_tunnel,
             commands::connect_server,
+            commands::pick_ssh_private_key,
+            commands::inspect_ssh_private_key,
             commands::disconnect_server,
             commands::inspect_server,
             commands::probe_egress_ip,

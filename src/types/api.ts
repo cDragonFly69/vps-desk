@@ -7,6 +7,8 @@ export type StepId =
   | "magpie"
   | "wireguard";
 
+export type SshAuthMethod = "password" | "privateKey";
+
 export interface SavedProfileView {
   id: string;
   host: string;
@@ -14,6 +16,9 @@ export interface SavedProfileView {
   username: string;
   note: string;
   hasSavedPassword: boolean;
+  authMethod: SshAuthMethod;
+  privateKeyPath: string;
+  hasSavedKeyPassphrase: boolean;
 }
 
 export interface ConnectRequest {
@@ -24,6 +29,16 @@ export interface ConnectRequest {
   useSavedPassword: boolean;
   rememberPassword: boolean;
   note: string;
+  authMethod: SshAuthMethod;
+  privateKeyPath: string;
+  privateKeyPassphrase: string;
+  useSavedPrivateKey: boolean;
+  useSavedKeyPassphrase: boolean;
+  rememberKeyPassphrase: boolean;
+}
+
+export interface PrivateKeyInspectResult {
+  needsPassphrase: boolean;
 }
 
 export interface HostKeyChallenge {
