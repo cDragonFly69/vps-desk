@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProfile {
@@ -12,6 +20,10 @@ pub struct ServerProfile {
     pub username: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default)]
+    pub private_key_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +35,12 @@ pub struct SavedProfileView {
     pub username: String,
     pub note: String,
     pub has_saved_password: bool,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default)]
+    pub private_key_path: String,
+    #[serde(default)]
+    pub has_saved_key_passphrase: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +57,44 @@ pub struct ConnectRequest {
     pub remember_password: bool,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default)]
+    pub private_key_path: String,
+    #[serde(default)]
+    pub private_key_passphrase: String,
+    #[serde(default)]
+    pub use_saved_private_key: bool,
+    #[serde(default)]
+    pub use_saved_key_passphrase: bool,
+    #[serde(default)]
+    pub remember_key_passphrase: bool,
+}
+
+impl Default for ConnectRequest {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            password: String::new(),
+            use_saved_password: false,
+            remember_password: false,
+            note: String::new(),
+            auth_method: SshAuthMethod::Password,
+            private_key_path: String::new(),
+            private_key_passphrase: String::new(),
+            use_saved_private_key: false,
+            use_saved_key_passphrase: false,
+            remember_key_passphrase: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateKeyInspectResult {
+    pub needs_passphrase: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,14 +261,17 @@ impl AccountConfig {
         static HOST_RE: OnceLock<Regex> = OnceLock::new();
 
         let user_re = USER_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9_-]{1,30}$").unwrap());
-        let host_re = HOST_RE
-            .get_or_init(|| Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$").unwrap());
+        let host_re = HOST_RE.get_or_init(|| {
+            Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$").unwrap()
+        });
 
         if self.username == "root" {
             return Err("工作用户不能使用 root。".into());
         }
         if !user_re.is_match(&self.username) {
-            return Err("用户名须为 2–31 位小写字母、数字、下划线或短横线，并以小写字母开头。".into());
+            return Err(
+                "用户名须为 2–31 位小写字母、数字、下划线或短横线，并以小写字母开头。".into(),
+            );
         }
         if !self.hostname.is_empty() && !host_re.is_match(&self.hostname) {
             return Err("机器名称须为 1–63 位字母、数字或短横线，首尾须为字母或数字。".into());
@@ -220,7 +279,10 @@ impl AccountConfig {
         if !self.password.is_empty() {
             if self.password.len() < 12
                 || self.password.len() > 256
-                || self.password.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+                || self
+                    .password
+                    .chars()
+                    .any(|c| matches!(c, '\r' | '\n' | '\0'))
             {
                 return Err("工作密码须为 12–256 位，不能包含换行或空字符。".into());
             }
@@ -241,8 +303,10 @@ impl LocaleConfig {
         static TZ_RE: OnceLock<Regex> = OnceLock::new();
         static LOCALE_RE: OnceLock<Regex> = OnceLock::new();
 
-        let tz_re = TZ_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$").unwrap());
-        let locale_re = LOCALE_RE.get_or_init(|| Regex::new(r"^[a-z]{2}_[A-Z]{2}\.UTF-8$").unwrap());
+        let tz_re = TZ_RE
+            .get_or_init(|| Regex::new(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$").unwrap());
+        let locale_re =
+            LOCALE_RE.get_or_init(|| Regex::new(r"^[a-z]{2}_[A-Z]{2}\.UTF-8$").unwrap());
 
         if self.timezone.contains("..") || !tz_re.is_match(&self.timezone) {
             return Err("请输入有效的 IANA 时区（例如 America/Los_Angeles）。".into());
@@ -365,7 +429,10 @@ impl WireGuardConfig {
         }
         if self.passphrase.len() < 8
             || self.passphrase.len() > 63
-            || !self.passphrase.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            || !self
+                .passphrase
+                .chars()
+                .all(|c| c.is_ascii_graphic() || c == ' ')
         {
             return Err("热点 Wi-Fi 密码须为 8–63 位可见 ASCII 字符（WPA2 要求）。".into());
         }
@@ -498,7 +565,11 @@ impl RdpPreferences {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RdpLaunchOutcome {
     Launched {
         local_address: String,
@@ -515,6 +586,14 @@ pub enum RdpLaunchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_profile_json_defaults_to_password_auth() {
+        let raw = r#"{"id":"srv-1","host":"203.0.113.10","port":22,"username":"root","note":""}"#;
+        let profile: ServerProfile = serde_json::from_str(raw).unwrap();
+        assert_eq!(profile.auth_method, SshAuthMethod::Password);
+        assert!(profile.private_key_path.is_empty());
+    }
 
     #[test]
     fn rdp_launch_outcome_matches_frontend_fields() {
@@ -539,11 +618,21 @@ mod tests {
 
     #[test]
     fn account_config_validation_rejects_root_and_short_password() {
-        assert!(AccountConfig::new("root", "", "", false).validate().is_err());
-        assert!(AccountConfig::new("work", "bad host!", "", false).validate().is_err());
-        assert!(AccountConfig::new("work", "dev-1234", "short", false).validate().is_err());
-        assert!(AccountConfig::new("work", "dev-a1b2c3d4", "", false).validate().is_ok());
-        assert!(AccountConfig::new("work", "", "ValidPass1234!", true).validate().is_ok());
+        assert!(AccountConfig::new("root", "", "", false)
+            .validate()
+            .is_err());
+        assert!(AccountConfig::new("work", "bad host!", "", false)
+            .validate()
+            .is_err());
+        assert!(AccountConfig::new("work", "dev-1234", "short", false)
+            .validate()
+            .is_err());
+        assert!(AccountConfig::new("work", "dev-a1b2c3d4", "", false)
+            .validate()
+            .is_ok());
+        assert!(AccountConfig::new("work", "", "ValidPass1234!", true)
+            .validate()
+            .is_ok());
     }
 
     #[test]

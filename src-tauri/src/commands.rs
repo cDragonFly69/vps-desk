@@ -4,11 +4,13 @@
 use crate::intel::ip_lookup::{detect_local_public_ip as probe_local_ip, lookup_ip};
 use crate::models::{
     ConnectOutcome, ConnectRequest, DeployLogEvent, DeployStepRequest, HotspotStatus,
-    IpIntelligence, MagpieConnectionMode, MagpieInfo, RdpLaunchOutcome, RdpPreferences,
-    SavedProfileView, ServerInfo, ServerProfile, WireGuardConfig, WireGuardInfo, WorkAccountInfo,
+    IpIntelligence, MagpieConnectionMode, MagpieInfo, PrivateKeyInspectResult, RdpLaunchOutcome,
+    RdpPreferences, SavedProfileView, ServerInfo, ServerProfile, SshAuthMethod, WireGuardConfig,
+    WireGuardInfo, WorkAccountInfo,
 };
 use crate::rdp::launcher::{cleanup_windows_rdp_credential, launch_remote_desktop};
 use crate::rdp::terminal::launch_ssh_terminal;
+use crate::ssh::auth::{private_key_needs_passphrase, resolve_private_key_file, SshAuth};
 use crate::ssh::jobs::watch_job;
 use crate::ssh::session::{ConnectSessionResult, SshSession};
 use crate::ssh::tunnel::{
@@ -89,7 +91,12 @@ impl AppState {
 }
 
 pub fn build_profile_id(host: &str, port: u16, username: &str) -> String {
-    let seed = format!("{}:{}:{}", host.trim().to_ascii_lowercase(), port, username.trim());
+    let seed = format!(
+        "{}:{}:{}",
+        host.trim().to_ascii_lowercase(),
+        port,
+        username.trim()
+    );
     let digest = Sha256::digest(seed.as_bytes());
     hex::encode(&digest[..8])
 }
@@ -104,10 +111,72 @@ pub fn validate_connect_request(req: &ConnectRequest) -> Result<(), String> {
     if req.username.trim().is_empty() {
         return Err("请填写 SSH 登录用户名。".into());
     }
-    if !req.use_saved_password && req.password.is_empty() {
-        return Err("请填写 SSH 登录密码。".into());
+    match req.auth_method {
+        SshAuthMethod::Password => {
+            if !req.use_saved_password && req.password.is_empty() {
+                return Err("请填写 SSH 登录密码。".into());
+            }
+        }
+        SshAuthMethod::PrivateKey => {
+            if !req.use_saved_private_key && req.private_key_path.trim().is_empty() {
+                return Err("请选择 SSH 私钥文件。".into());
+            }
+        }
     }
     Ok(())
+}
+
+fn saved_profile_key_path(state: &AppState, profile_id: &str) -> Result<String, String> {
+    let profiles = state.profiles.list()?;
+    profiles
+        .into_iter()
+        .find(|p| p.id == profile_id)
+        .map(|p| p.private_key_path)
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| "未找到该服务器已保存的私钥路径，请重新选择私钥文件。".to_string())
+}
+
+pub fn resolve_connect_auth(
+    req: &ConnectRequest,
+    saved_password: Option<String>,
+    saved_key_path: Option<String>,
+    saved_key_passphrase: Option<String>,
+) -> Result<SshAuth, String> {
+    match req.auth_method {
+        SshAuthMethod::Password => {
+            let password = if req.use_saved_password && req.password.is_empty() {
+                saved_password.ok_or_else(|| {
+                    "本机钥匙串中未找到该服务器的已保存密码，请手动输入密码。".to_string()
+                })?
+            } else {
+                req.password.clone()
+            };
+            if password.is_empty() {
+                return Err("请填写 SSH 登录密码。".into());
+            }
+            Ok(SshAuth::Password { password })
+        }
+        SshAuthMethod::PrivateKey => {
+            let raw_path = if req.private_key_path.trim().is_empty() && req.use_saved_private_key {
+                saved_key_path.ok_or_else(|| {
+                    "未找到该服务器已保存的私钥路径，请重新选择私钥文件。".to_string()
+                })?
+            } else {
+                req.private_key_path.clone()
+            };
+            let path = resolve_private_key_file(&raw_path)?
+                .to_string_lossy()
+                .into_owned();
+            let passphrase = if !req.private_key_passphrase.is_empty() {
+                Some(req.private_key_passphrase.clone())
+            } else if req.use_saved_key_passphrase {
+                saved_key_passphrase.filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            Ok(SshAuth::PrivateKey { path, passphrase })
+        }
+    }
 }
 
 #[tauri::command]
@@ -121,6 +190,12 @@ pub async fn list_profiles(state: State<'_, AppState>) -> Result<Vec<SavedProfil
             .ok()
             .flatten()
             .is_some();
+        let has_saved_key_passphrase = state
+            .secrets
+            .get_ssh_key_passphrase(&p.id)
+            .ok()
+            .flatten()
+            .is_some();
         views.push(SavedProfileView {
             id: p.id,
             host: p.host,
@@ -128,6 +203,9 @@ pub async fn list_profiles(state: State<'_, AppState>) -> Result<Vec<SavedProfil
             username: p.username,
             note: p.note,
             has_saved_password: has_saved,
+            auth_method: p.auth_method,
+            private_key_path: p.private_key_path,
+            has_saved_key_passphrase,
         });
     }
     Ok(views)
@@ -136,7 +214,33 @@ pub async fn list_profiles(state: State<'_, AppState>) -> Result<Vec<SavedProfil
 #[tauri::command]
 pub async fn delete_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let _ = state.secrets.delete_ssh_password(&id);
+    let _ = state.secrets.delete_ssh_key_passphrase(&id);
     state.profiles.delete(&id)
+}
+
+#[tauri::command]
+pub async fn pick_ssh_private_key() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择 SSH 私钥文件")
+            .add_filter("SSH 私钥", &["key", "pem"])
+            .add_filter("所有文件", &["*"])
+            .pick_file()
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败：{e}"))
+}
+
+#[tauri::command]
+pub async fn inspect_ssh_private_key(path: String) -> Result<PrivateKeyInspectResult, String> {
+    tokio::task::spawn_blocking(move || {
+        Ok(PrivateKeyInspectResult {
+            needs_passphrase: private_key_needs_passphrase(&path)?,
+        })
+    })
+    .await
+    .map_err(|e| format!("检查私钥文件失败：{e}"))?
 }
 
 #[tauri::command]
@@ -164,16 +268,47 @@ pub async fn connect_server(
     let username = req.username.trim().to_string();
     let profile_id = build_profile_id(&host, req.port, &username);
 
-    let password = if req.use_saved_password && req.password.is_empty() {
-        state
-            .secrets
-            .get_ssh_password(&profile_id)?
-            .ok_or_else(|| "本机钥匙串中未找到该服务器的已保存密码，请手动输入密码。".to_string())?
+    let saved_password = if req.auth_method == SshAuthMethod::Password
+        && req.use_saved_password
+        && req.password.is_empty()
+    {
+        state.secrets.get_ssh_password(&profile_id)?
     } else {
-        req.password.clone()
+        None
+    };
+    let saved_key_path = if req.auth_method == SshAuthMethod::PrivateKey
+        && req.private_key_path.trim().is_empty()
+        && req.use_saved_private_key
+    {
+        Some(saved_profile_key_path(&state, &profile_id)?)
+    } else {
+        None
+    };
+    let saved_key_passphrase = if req.auth_method == SshAuthMethod::PrivateKey
+        && req.private_key_passphrase.is_empty()
+        && req.use_saved_key_passphrase
+    {
+        state.secrets.get_ssh_key_passphrase(&profile_id)?
+    } else {
+        None
+    };
+    let auth = resolve_connect_auth(&req, saved_password, saved_key_path, saved_key_passphrase)?;
+    let remember_password = req.remember_password;
+    let remember_key_passphrase = req.remember_key_passphrase;
+    let password_to_store = match &auth {
+        SshAuth::Password { password } => Some(password.clone()),
+        SshAuth::PrivateKey { .. } => None,
+    };
+    let passphrase_to_store = match &auth {
+        SshAuth::PrivateKey { passphrase, .. } => passphrase.clone(),
+        SshAuth::Password { .. } => None,
+    };
+    let private_key_path = match &auth {
+        SshAuth::PrivateKey { path, .. } => path.clone(),
+        SshAuth::Password { .. } => String::new(),
     };
 
-    match SshSession::connect(&host, req.port, &username, &password, state.trust.clone()).await? {
+    match SshSession::connect(&host, req.port, &username, auth, state.trust.clone()).await? {
         ConnectSessionResult::NeedsTrust(challenge) => Ok(ConnectOutcome::NeedsTrust { challenge }),
         ConnectSessionResult::Connected(session) => {
             // Tear down any previous single-active connection cleanly
@@ -191,10 +326,21 @@ pub async fn connect_server(
                 port: req.port,
                 username,
                 note: req.note.trim().to_string(),
+                auth_method: req.auth_method,
+                private_key_path,
             };
             let _ = state.profiles.upsert(profile);
-            if req.remember_password {
-                let _ = state.secrets.set_ssh_password(&profile_id, &password);
+            if req.auth_method == SshAuthMethod::Password && remember_password {
+                if let Some(password) = password_to_store {
+                    let _ = state.secrets.set_ssh_password(&profile_id, &password);
+                }
+            }
+            if req.auth_method == SshAuthMethod::PrivateKey && remember_key_passphrase {
+                if let Some(passphrase) = passphrase_to_store.filter(|s| !s.is_empty()) {
+                    let _ = state
+                        .secrets
+                        .set_ssh_key_passphrase(&profile_id, &passphrase);
+                }
             }
 
             *state.active.lock().await = Some(ActiveConnection {
@@ -217,7 +363,9 @@ pub async fn disconnect_server(state: State<'_, AppState>) -> Result<(), String>
 
 async fn current_session(state: &State<'_, AppState>) -> Result<(Arc<SshSession>, String), String> {
     let guard = state.active.lock().await;
-    let conn = guard.as_ref().ok_or_else(|| "尚未连接服务器。".to_string())?;
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| "尚未连接服务器。".to_string())?;
     Ok((conn.session.clone(), conn.observed_egress_ip.clone()))
 }
 
@@ -258,12 +406,16 @@ pub async fn start_deploy_step(
     let (session, egress) = current_session(&state).await?;
     let options = match req.step.as_str() {
         "account" => {
-            let cfg = req.account.ok_or_else(|| "缺少工作账户配置参数。".to_string())?;
+            let cfg = req
+                .account
+                .ok_or_else(|| "缺少工作账户配置参数。".to_string())?;
             cfg.validate()?;
             serde_json::to_value(cfg).map_err(|e| e.to_string())?
         }
         "localization" => {
-            let cfg = req.locale.ok_or_else(|| "请先确认时区和 Locale 设置。".to_string())?;
+            let cfg = req
+                .locale
+                .ok_or_else(|| "请先确认时区和 Locale 设置。".to_string())?;
             cfg.validate()?;
             serde_json::to_value(cfg).map_err(|e| e.to_string())?
         }
@@ -319,7 +471,8 @@ pub async fn start_deploy_step(
             },
         );
         let data_dir = state.data_dir.clone();
-        match tokio::task::spawn_blocking(move || ensure_local_wireguard_installed(&data_dir)).await {
+        match tokio::task::spawn_blocking(move || ensure_local_wireguard_installed(&data_dir)).await
+        {
             Ok(Ok(())) => {
                 let _ = app.emit(
                     "deploy-log",
@@ -334,7 +487,9 @@ pub async fn start_deploy_step(
                     "deploy-log",
                     DeployLogEvent {
                         step: step_name.clone(),
-                        line: format!("提示（本机 WireGuard 自动安装未完成，可稍后手动安装）：{err}"),
+                        line: format!(
+                            "提示（本机 WireGuard 自动安装未完成，可稍后手动安装）：{err}"
+                        ),
                     },
                 );
             }
@@ -401,7 +556,9 @@ fn enrich_magpie_info(
 pub async fn get_magpie_info(state: State<'_, AppState>) -> Result<MagpieInfo, String> {
     let (session, active_port) = {
         let guard = state.active.lock().await;
-        let conn = guard.as_ref().ok_or_else(|| "尚未连接服务器。".to_string())?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "尚未连接服务器。".to_string())?;
         (
             conn.session.clone(),
             conn.magpie_tunnel.as_ref().map(MagpieTunnel::local_port),
@@ -429,7 +586,9 @@ pub async fn start_magpie_tunnel(state: State<'_, AppState>) -> Result<MagpieInf
     let _guard = state.magpie_tunnel_lock.lock().await;
     let (session, existing_port) = {
         let guard = state.active.lock().await;
-        let conn = guard.as_ref().ok_or_else(|| "尚未连接服务器。".to_string())?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "尚未连接服务器。".to_string())?;
         (
             conn.session.clone(),
             conn.magpie_tunnel.as_ref().map(MagpieTunnel::local_port),
@@ -473,7 +632,9 @@ pub async fn stop_magpie_tunnel(state: State<'_, AppState>) -> Result<MagpieInfo
     let _guard = state.magpie_tunnel_lock.lock().await;
     let session = {
         let mut guard = state.active.lock().await;
-        let conn = guard.as_mut().ok_or_else(|| "尚未连接服务器。".to_string())?;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| "尚未连接服务器。".to_string())?;
         if let Some(tunnel) = conn.magpie_tunnel.take() {
             tunnel.stop();
         }
@@ -571,7 +732,13 @@ pub async fn start_wireguard_hotspot(
     if wg_info.client_config.is_empty() {
         return Err("未能取得本机独立的 WireGuard 配置。".into());
     }
-    if let Some(conn) = state.active.lock().await.as_mut().filter(|c| Arc::ptr_eq(&c.session, &session)) {
+    if let Some(conn) = state
+        .active
+        .lock()
+        .await
+        .as_mut()
+        .filter(|c| Arc::ptr_eq(&c.session, &session))
+    {
         conn.observed_egress_ip = egress.clone();
     } else {
         return Err("服务器连接已切换，请重新启动热点。".into());
@@ -599,7 +766,9 @@ pub async fn open_remote_desktop(state: State<'_, AppState>) -> Result<RdpLaunch
     let _tunnel_guard = state.tunnel_lock.lock().await;
     let (session, profile_id, existing_port) = {
         let guard = state.active.lock().await;
-        let conn = guard.as_ref().ok_or_else(|| "尚未连接服务器。".to_string())?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "尚未连接服务器。".to_string())?;
         (
             conn.session.clone(),
             conn.profile_id.clone(),
@@ -661,7 +830,12 @@ pub async fn open_ssh_terminal(state: State<'_, AppState>) -> Result<(), String>
     } else {
         session.login_username.clone()
     };
-    launch_ssh_terminal(&session.host, session.port, &target_user)
+    launch_ssh_terminal(
+        &session.host,
+        session.port,
+        &target_user,
+        session.identity_file.as_deref(),
+    )
 }
 
 pub fn validate_external_https_url(url: &str) -> Result<&str, String> {
@@ -716,12 +890,9 @@ mod tests {
     fn validate_connect_request_rejects_empty_host_or_zero_port() {
         let bad_host = ConnectRequest {
             host: "   ".into(),
-            port: 22,
             username: "root".into(),
             password: "pw".into(),
-            use_saved_password: false,
-            remember_password: false,
-            note: String::new(),
+            ..ConnectRequest::default()
         };
         assert!(validate_connect_request(&bad_host).is_err());
 
@@ -730,11 +901,104 @@ mod tests {
             port: 0,
             username: "root".into(),
             password: "pw".into(),
-            use_saved_password: false,
-            remember_password: false,
-            note: String::new(),
+            ..ConnectRequest::default()
         };
         assert!(validate_connect_request(&bad_port).is_err());
+    }
+
+    #[test]
+    fn validate_connect_request_keeps_password_login_and_accepts_ubuntu_key_login() {
+        let missing_password = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "root".into(),
+            ..ConnectRequest::default()
+        };
+        assert_eq!(
+            validate_connect_request(&missing_password).unwrap_err(),
+            "请填写 SSH 登录密码。"
+        );
+
+        let password_ok = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "ubuntu".into(),
+            password: "pw".into(),
+            ..ConnectRequest::default()
+        };
+        assert!(validate_connect_request(&password_ok).is_ok());
+
+        let saved_password_ok = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "root".into(),
+            use_saved_password: true,
+            ..ConnectRequest::default()
+        };
+        assert!(validate_connect_request(&saved_password_ok).is_ok());
+
+        let missing_key = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "ubuntu".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            ..ConnectRequest::default()
+        };
+        assert_eq!(
+            validate_connect_request(&missing_key).unwrap_err(),
+            "请选择 SSH 私钥文件。"
+        );
+
+        let key_ok = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "ubuntu".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: "/tmp/ssh-key-2026-12-19 (1).key".into(),
+            ..ConnectRequest::default()
+        };
+        assert!(validate_connect_request(&key_ok).is_ok());
+    }
+
+    #[test]
+    fn resolve_connect_auth_uses_saved_password_and_rejects_missing_saved_secret() {
+        let req = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "root".into(),
+            use_saved_password: true,
+            ..ConnectRequest::default()
+        };
+        match resolve_connect_auth(&req, Some("saved-secret".into()), None, None).unwrap() {
+            SshAuth::Password { password } => assert_eq!(password, "saved-secret"),
+            SshAuth::PrivateKey { .. } => panic!("expected password auth"),
+        }
+        assert!(resolve_connect_auth(&req, None, None, None).is_err());
+    }
+
+    #[test]
+    fn resolve_connect_auth_loads_private_key_path_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-key-2026-12-19 (1).key");
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-q", "-f"])
+            .arg(&path)
+            .args(["-N", ""])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let req = ConnectRequest {
+            host: "1.2.3.4".into(),
+            username: "ubuntu".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: path.to_string_lossy().into_owned(),
+            ..ConnectRequest::default()
+        };
+        match resolve_connect_auth(&req, None, None, None).unwrap() {
+            SshAuth::PrivateKey {
+                path: resolved,
+                passphrase,
+            } => {
+                assert_eq!(resolved, path.to_string_lossy());
+                assert!(passphrase.is_none());
+            }
+            SshAuth::Password { .. } => panic!("expected private key auth"),
+        }
     }
 
     #[test]

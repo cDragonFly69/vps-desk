@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ConnectOutcome,
   ConnectRequest,
+  PrivateKeyInspectResult,
   DeployLogEvent,
   DeployStepRequest,
   HotspotStatus,
@@ -26,6 +27,9 @@ export const api = {
   hasActiveRdpTunnel: () => invoke<boolean>("has_active_rdp_tunnel"),
   connectServer: (req: ConnectRequest) =>
     invoke<ConnectOutcome>("connect_server", { req }),
+  pickSshPrivateKey: () => invoke<string | null>("pick_ssh_private_key"),
+  inspectSshPrivateKey: (path: string) =>
+    invoke<PrivateKeyInspectResult>("inspect_ssh_private_key", { path }),
   disconnectServer: () => invoke<void>("disconnect_server"),
   inspectServer: () => invoke<ServerInfo>("inspect_server"),
   probeEgressIp: () => invoke<string>("probe_egress_ip"),
